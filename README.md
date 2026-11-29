@@ -46,10 +46,14 @@ scripts/
 k8s/                       # Deployment, Service, and ConfigMap
 argocd/
 └── application.yaml        # Argo CD follows main/k8s
+infra/                     # Terraform files and the committed provider lock file
+ansible/                   # Local inventory and an idempotent configuration playbook
 
 .github/workflows/
 ├── ci.yml                  # Tests, builds, scans, and publishes the image
-└── m5.yml                  # Tests GitOps in a throwaway kind cluster
+├── m5.yml                  # Tests GitOps in a throwaway kind cluster
+├── terraform.yml           # Checks M6 IaC and exercises Docker on a disposable runner
+└── ansible.yml             # Checks repeat runs and a preview without changing files
 ```
 
 ## Requirements
@@ -243,6 +247,127 @@ kubectl -n m4 get deployment repo-manager -o jsonpath='{..image}'
 Do not use `kubectl rollout undo`: self-heal would put the bad version back
 because Git still names that image. Keep both the image bump and its revert in
 history so the deployment and rollback have an audit trail.
+
+## Infrastructure as code
+
+The Week 11 infrastructure block of M6 is described in `infra/`. It creates
+three Docker resources: the public SHA-pinned Repository Manager image, the
+`inf345-net` network, and the `inf345-app` container. Every input has a default
+and a description, so the configuration needs no interactive variable values.
+The container receives `PORT` from `internal_port`; `host_port` controls the
+published port on the laptop.
+
+Terraform 1.10 or newer is required. CI uses the lab's pinned Terraform 1.16.4.
+The Docker provider constraint `~> 4.6` accepts versions from 4.6 up to, but
+excluding, 5.0. The committed `.terraform.lock.hcl` pins provider 4.7.0 and
+contains verified hashes for macOS ARM64 and Linux AMD64.
+
+Initialize and check the configuration:
+
+```bash
+cd infra
+terraform init -lockfile=readonly
+terraform fmt -check -recursive
+terraform validate
+terraform plan
+```
+
+A fresh plan reports `3 to add, 0 to change, 0 to destroy`. The references
+`docker_image.app.image_id` and `docker_network.app.name` tell Terraform to
+create the image and network before the container.
+
+For apply, start Docker Desktop. On macOS, set the Docker socket in the same
+terminal before running Terraform:
+
+```bash
+export DOCKER_HOST="$(docker context inspect --format '{{.Endpoints.docker.Host}}')"
+terraform apply
+curl "$(terraform output -raw healthz_url)"
+terraform state list
+```
+
+The image and container both set `platform = "linux/amd64"`, so Apple-silicon
+Macs can use Docker's emulation for the published Intel image. The platform
+field is ignored when comparing the container with Docker's reported value,
+which avoids a replacement on every plan.
+
+After apply, compare these two plans without applying them:
+
+```bash
+terraform plan -var restart_policy=unless-stopped
+terraform plan -var host_port=9090
+```
+
+Changing the restart policy updates the container in place; changing its
+published port replaces it. To exercise drift detection and recovery on the
+container this configuration owns:
+
+```bash
+docker rm -f inf345-app
+terraform plan
+terraform apply
+curl "$(terraform output -raw healthz_url)"
+```
+
+The drift plan recreates only the deleted container. Clean up with
+`terraform destroy` when finished. The image stays cached because
+`keep_locally = true`.
+
+Commit the four `.tf` files and `.terraform.lock.hcl`. State, provider cache,
+variable-value files, plans, and crash logs are ignored. State and provider
+cache must never enter Git history; deleting them in a later commit is not
+enough. The lock file is deliberately tracked because it pins the dependency
+and its checksums.
+
+From the repository root, run the official checker against committed files:
+
+```bash
+curl -fsSLo /tmp/check_iac.py https://raw.githubusercontent.com/inf345/inf345-week11-lab/26216c7e303c79a80a0e7471a8d853bce561eef0/check_iac.py
+echo "d35c006b73452fd303507481ee64d94fc37edeac5bc158328b91ef28db4ab547  /tmp/check_iac.py" | shasum -a 256 -c -
+python3 /tmp/check_iac.py --path . --tool terraform
+```
+
+The checker needs only Python and Git. It runs Terraform in a fresh temporary
+copy of the committed configuration, with no state. The expected result is
+`RESULT: 25/25` for the infrastructure block; this is not the full M6 score.
+
+The **Terraform** Actions workflow runs on relevant pushes to `infra` and
+`main`, pull requests to `main`, and manual dispatch. It runs the same pinned
+checker, then applies the configuration on the runner's own Docker, checks
+`/healthz`, verifies the two change plans, deletes and recovers the container,
+and destroys the resources. No state or plan is uploaded or committed, and no
+application-cluster credentials are used.
+
+## Ansible practice
+
+`ansible/inventory.ini` targets this computer through a local connection.
+`ansible/site.yml` creates `~/inf345-app`, writes `app.env` with `PORT=8080`,
+and notifies the `Restart the app` handler only when the configuration changes.
+The lab handler appends a line to `restarts.log`; it demonstrates notifications
+without managing a real system service.
+
+Use Python 3.14 with the lab's pinned `ansible-core==2.21.4`. With the existing
+`uv` installation, an isolated tool environment avoids a global installation:
+
+```bash
+uv tool run --python 3.14 --from ansible-core==2.21.4 ansible-playbook -i ansible/inventory.ini ansible/site.yml --syntax-check
+uv tool run --python 3.14 --from ansible-core==2.21.4 ansible-playbook -i ansible/inventory.ini ansible/site.yml
+uv tool run --python 3.14 --from ansible-core==2.21.4 ansible-playbook -i ansible/inventory.ini ansible/site.yml
+```
+
+On a fresh target, the first run reports `changed=3`. The second reports
+`ok=3 changed=0`, and `~/inf345-app/restarts.log` contains exactly one line.
+Preview a different port without applying it:
+
+```bash
+uv tool run --python 3.14 --from ansible-core==2.21.4 ansible-playbook -i ansible/inventory.ini ansible/site.yml --check --diff -e app_port=9090
+cat ~/inf345-app/app.env
+```
+
+The preview reports `changed=1`; the actual file remains `PORT=8080` and the
+handler adds no restart. The **Ansible** Actions workflow verifies these
+behaviors on a fresh runner, including that localhost was actually matched.
+This practice is separate from the marked M6 infrastructure block.
 
 ## Current API
 
