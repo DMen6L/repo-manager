@@ -1,0 +1,135 @@
+name: Terraform
+
+on:
+  push:
+    branches: [main, infra]
+    paths: ["infra/**", ".gitignore", ".github/workflows/terraform.yml"]
+  pull_request:
+    branches: [main]
+    paths: ["infra/**", ".gitignore", ".github/workflows/terraform.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+    working-directory: infra
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    name: M6 infrastructure and Docker lab
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      TF_IN_AUTOMATION: "1"
+      TF_INPUT: "0"
+      # All apply/destroy exercises use only this disposable runner's Docker.
+      DOCKER_HOST: unix:///var/run/docker.sock
+    steps:
+      - name: Check out the committed configuration and full history
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Set up the lab's pinned Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.16.4"
+          terraform_wrapper: false
+
+      - name: Set up Python for the official checker
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Formatting is canonical
+        run: terraform fmt -check -recursive -diff
+
+      - name: Download exactly the provider in the lock file
+        id: init
+        run: terraform init -input=false -lockfile=readonly
+
+      - name: The configuration is valid
+        run: terraform validate
+
+      - name: A fresh plan creates the three resources
+        run: terraform plan -input=false -lock=false
+
+      - name: Run the official M6 infrastructure checker
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/check_iac.py" https://raw.githubusercontent.com/inf345/inf345-week11-lab/26216c7e303c79a80a0e7471a8d853bce561eef0/check_iac.py
+          echo "d35c006b73452fd303507481ee64d94fc37edeac5bc158328b91ef28db4ab547  $RUNNER_TEMP/check_iac.py" | sha256sum -c -
+          python "$RUNNER_TEMP/check_iac.py" --path "$GITHUB_WORKSPACE" --tool terraform | tee "$RUNNER_TEMP/iac-check.txt"
+          grep -qx 'RESULT: 25/25' "$RUNNER_TEMP/iac-check.txt"
+          echo "::notice title=M6 infrastructure::RESULT: 25/25"
+          printf '%s\n' '## M6 infrastructure' '' '```text' >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/iac-check.txt" >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Apply on this disposable runner
+        run: terraform apply -input=false -auto-approve
+
+      - name: The service answers and the state lists three resources
+        run: |
+          curl --fail --silent --show-error --retry 30 --retry-delay 1 --retry-all-errors --max-time 5 "$(terraform output -raw healthz_url)"
+          terraform state list | tee "$RUNNER_TEMP/state-resources.txt"
+          test "$(wc -l < "$RUNNER_TEMP/state-resources.txt")" -eq 3
+          terraform plan -input=false -lock=false -detailed-exitcode
+          echo "::notice title=Terraform apply::Health endpoint responds; three resources exist; a second plan has no changes."
+
+      - name: Restart policy updates but a published port replaces the container
+        run: |
+          terraform plan -input=false -lock=false -var=restart_policy=unless-stopped -out="$RUNNER_TEMP/restart.tfplan"
+          terraform show -json "$RUNNER_TEMP/restart.tfplan" > "$RUNNER_TEMP/restart-plan.json"
+          terraform plan -input=false -lock=false -var=host_port=9090 -out="$RUNNER_TEMP/port.tfplan"
+          terraform show -json "$RUNNER_TEMP/port.tfplan" > "$RUNNER_TEMP/port-plan.json"
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          folder = Path(os.environ["RUNNER_TEMP"])
+          def actions(filename):
+              plan = json.loads((folder / filename).read_text())
+              return {item["address"]: item["change"]["actions"] for item in plan["resource_changes"]}
+
+          restart = actions("restart-plan.json")
+          port = actions("port-plan.json")
+          assert restart["docker_container.app"] == ["update"], restart
+          assert set(port["docker_container.app"]) == {"delete", "create"}, port
+          for resource in ("docker_image.app", "docker_network.app"):
+              assert restart[resource] == port[resource] == ["no-op"]
+          print("::notice title=Terraform change plans::Restart policy updates in place; host port replaces only the container.")
+          PY
+
+      - name: Detect and repair a container deleted outside Terraform
+        run: |
+          docker rm -f inf345-app
+          terraform plan -input=false -lock=false -out="$RUNNER_TEMP/drift.tfplan"
+          terraform show -json "$RUNNER_TEMP/drift.tfplan" > "$RUNNER_TEMP/drift-plan.json"
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          plan = json.loads((Path(os.environ["RUNNER_TEMP"]) / "drift-plan.json").read_text())
+          changes = {item["address"]: item["change"]["actions"] for item in plan["resource_changes"]}
+          assert changes["docker_container.app"] == ["create"], changes
+          assert changes["docker_image.app"] == changes["docker_network.app"] == ["no-op"]
+          assert any(item["address"] == "docker_container.app" and item["change"]["actions"] == ["delete"] for item in plan["resource_drift"])
+          PY
+          terraform apply -input=false -auto-approve "$RUNNER_TEMP/drift.tfplan"
+          curl --fail --silent --show-error --retry 30 --retry-delay 1 --retry-all-errors --max-time 5 "$(terraform output -raw healthz_url)"
+          echo "::notice title=Terraform drift::The deleted container was detected, recreated, and answered /healthz again."
+
+      - name: Destroy the runner's resources
+        if: ${{ always() && steps.init.outcome == 'success' }}
+        run: terraform destroy -input=false -auto-approve
