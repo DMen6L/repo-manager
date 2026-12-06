@@ -1,10 +1,23 @@
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, status
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from starlette.responses import Response
+
+from backend.metrics import REGISTRY, RequestMetricsMiddleware
 
 app = FastAPI(title="Repository Manager API")
+app.add_middleware(RequestMetricsMiddleware)
 
 CASES_DIR = Path(__file__).resolve().parents[2] / "cases"
+
+
+@app.get("/metrics", include_in_schema=False)
+def metrics() -> Response:
+    return Response(
+        content=generate_latest(REGISTRY),
+        headers={"Content-Type": CONTENT_TYPE_LATEST},
+    )
 
 
 def _case_directory(case_name: str) -> Path:

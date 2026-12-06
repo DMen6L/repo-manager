@@ -11,6 +11,10 @@ spec:
     metadata:
       labels:
         app: repo-manager                    # 4. the label every Pod gets - the same as 3
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
     spec:
       securityContext:
         runAsNonRoot: true           # 5. refuse to start as root (week 5: USER 1000:1000)
@@ -19,7 +23,7 @@ spec:
       containers:
         - name: app
           # 6. your M3 image: ghcr.io/<owner>/<project> in lowercase, a colon, the FULL 40-character SHA
-          image: ghcr.io/dmen6l/repo-manager:63d6c2bdeb68b11180c95698d3ca9820fe1520bb
+          image: ghcr.io/dmen6l/repo-manager:78857c8595d273a5c372697a4069dd49f573a008
           ports:
             - name: http
               containerPort: 8080    # 7. the number your ConfigMap gives PORT
