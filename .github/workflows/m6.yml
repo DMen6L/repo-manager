@@ -96,7 +96,7 @@ jobs:
 
       - name: Grafana reloads the dashboard from Git after recreation
         run: |
-          docker compose -f monitoring/compose.yaml -f "$RUNNER_TEMP/m6-compose.yml" up -d --no-build --force-recreate grafana
+          docker compose -f monitoring/compose.yaml -f "$RUNNER_TEMP/m6-compose.yml" up -d --no-build --no-deps --force-recreate grafana
           python scripts/check_monitoring.py
           echo "::notice title=M6 monitoring stack::Prometheus is UP; four dashboard queries return data; Grafana reloads the dashboard after recreation."
 

@@ -435,7 +435,7 @@ return finite values. Grafana loads the dashboard from Git on every start;
 verify that it survives recreation:
 
 ```bash
-docker compose -f monitoring/compose.yaml up -d --force-recreate grafana
+docker compose -f monitoring/compose.yaml up -d --no-deps --force-recreate grafana
 python3 scripts/check_monitoring.py
 ```
 

@@ -3,6 +3,7 @@
 
 import json
 import math
+from http.client import HTTPException
 from pathlib import Path
 import time
 import urllib.error
@@ -25,6 +26,7 @@ def check() -> None:
     last_error = "The services have not answered yet"
     while time.monotonic() < deadline:
         try:
+            assert get_json(APP_URL + "/healthz")["status"] == "ok", "The app is not ready"
             targets = get_json(PROMETHEUS_URL + "/api/v1/targets")["data"]["activeTargets"]
             assert any(
                 target["labels"].get("job") == "app" and target["health"] == "up"
@@ -35,8 +37,8 @@ def check() -> None:
             datasource = get_json(GRAFANA_URL + "/api/datasources/uid/prometheus")
             assert datasource["url"] == "http://prometheus:9090"
             break
-        except (urllib.error.URLError, TimeoutError, ValueError, KeyError, AssertionError) as error:
-            last_error = str(error)
+        except (OSError, HTTPException, ValueError, KeyError, AssertionError) as error:
+            last_error = f"{type(error).__name__}: {error}"
             time.sleep(2)
     else:
         raise RuntimeError(last_error)
@@ -65,11 +67,17 @@ def check() -> None:
                 assert all(math.isfinite(float(item["value"][1])) for item in series), panel["title"]
             print("Prometheus target UP; Grafana provisioned; all four dashboard queries return data.")
             return
-        except (urllib.error.URLError, TimeoutError, ValueError, KeyError, AssertionError) as error:
-            last_error = str(error)
+        except (OSError, HTTPException, ValueError, KeyError, AssertionError) as error:
+            last_error = f"{type(error).__name__}: {error}"
             time.sleep(2)
     raise RuntimeError(last_error)
 
 
 if __name__ == "__main__":
-    check()
+    try:
+        check()
+    except Exception as error:
+        message = f"{type(error).__name__}: {error}"
+        message = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        print(f"::error title=M6 monitoring stack::{message}", flush=True)
+        raise
