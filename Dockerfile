@@ -19,4 +19,4 @@ EXPOSE 8080
 
 USER 1000:1000
 
-CMD ["sh", "-c", "exec uvicorn backend.server:app --host 0.0.0.0 --port \"$PORT\""]
+CMD ["sh", "-c", "exec uvicorn backend.server:app --host 0.0.0.0 --no-access-log --port \"$PORT\""]

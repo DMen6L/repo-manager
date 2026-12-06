@@ -8,4 +8,5 @@ exec uv run --directory "$PROJECT_ROOT/backend" \
   uvicorn backend.server:app \
   --app-dir src \
   --host 0.0.0.0 \
+  --no-access-log \
   --port "$PORT"

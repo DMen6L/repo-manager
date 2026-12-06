@@ -11,6 +11,10 @@ spec:
     metadata:
       labels:
         app: repo-manager                    # 4. the label every Pod gets - the same as 3
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
     spec:
       securityContext:
         runAsNonRoot: true           # 5. refuse to start as root (week 5: USER 1000:1000)

@@ -1,0 +1,144 @@
+name: M6
+
+on:
+  push:
+    branches: [main, m6-finisher]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  m6:
+    name: M6 checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out the pushed commit and complete history
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Install the marker dependency
+        run: python -m pip install --quiet pyyaml==6.0.3
+
+      - name: Download and verify both official markers
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/mark_m6.py" https://raw.githubusercontent.com/inf345/inf345-week12-lab/addd1ef85027130e7e3f62a3a4e65b6ff84c1c5c/mark_m6.py
+          echo "6b1e515309e26a515eb0a027da5f35768abe2428ab67fd5233abb007c3a82595  $RUNNER_TEMP/mark_m6.py" | sha256sum -c -
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/check_iac.py" https://raw.githubusercontent.com/inf345/inf345-week11-lab/26216c7e303c79a80a0e7471a8d853bce561eef0/check_iac.py
+          echo "d35c006b73452fd303507481ee64d94fc37edeac5bc158328b91ef28db4ab547  $RUNNER_TEMP/check_iac.py" | sha256sum -c -
+
+      - name: Install checksum-verified Prometheus and promtool 3.13.3
+        env:
+          PROM_VERSION: "3.13.3"
+          PROM_SHA256: b349c732d8a853e657d0e7ae1bbad4d11b586615fb65fdc59d896b9f869c001e
+        run: |
+          cd "$RUNNER_TEMP"
+          dir="prometheus-${PROM_VERSION}.linux-amd64"
+          curl -fsSLO --retry 3 "https://github.com/prometheus/prometheus/releases/download/v${PROM_VERSION}/${dir}.tar.gz"
+          echo "${PROM_SHA256}  ${dir}.tar.gz" | sha256sum -c -
+          tar -xzf "${dir}.tar.gz" "${dir}/prometheus" "${dir}/promtool"
+          sudo install -m 0755 "${dir}/prometheus" "${dir}/promtool" /usr/local/bin/
+
+      - name: Build the metrics image from this commit
+        run: docker build --tag m6-local:pr .
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.16.4"
+          terraform_wrapper: false
+
+      - name: Run the full official M6 grader
+        run: |
+          python "$RUNNER_TEMP/mark_m6.py" --path . --live --image m6-local:pr \
+            --tool terraform --check-iac "$RUNNER_TEMP/check_iac.py" \
+            --json-out "$RUNNER_TEMP/m6-result.json"
+
+      - name: Require every checkpoint to pass
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          result = json.loads((Path(os.environ["RUNNER_TEMP"]) / "m6-result.json").read_text())
+          assert not result["capped"], "An M6 gate failed"
+          assert not result["skipped"], "The full mark requires all live checks to run"
+          assert result["score"] == 100, result
+          assert len(result["blocks"]) == 4
+          print("Verified all four M6 blocks: SCORE: 100/100")
+          PY
+
+      - name: Start the actual Prometheus and Grafana stack
+        run: |
+          docker compose -f monitoring/compose.yaml config --quiet
+          promtool check config monitoring/prometheus.yml
+          printf '%s\n' 'services:' '  app:' '    image: m6-local:pr' > "$RUNNER_TEMP/m6-compose.yml"
+          docker compose -f monitoring/compose.yaml -f "$RUNNER_TEMP/m6-compose.yml" up -d --no-build
+          python scripts/check_monitoring.py
+
+      - name: Grafana reloads the dashboard from Git after recreation
+        run: |
+          docker compose -f monitoring/compose.yaml -f "$RUNNER_TEMP/m6-compose.yml" up -d --no-build --force-recreate grafana
+          python scripts/check_monitoring.py
+          echo "::notice title=M6 monitoring stack::Prometheus is UP; four dashboard queries return data; Grafana reloads the dashboard after recreation."
+
+      - name: Clean up the disposable monitoring stack
+        if: ${{ always() }}
+        run: docker compose -f monitoring/compose.yaml down --volumes --remove-orphans
+
+      - name: Report the actual M6 score and checkpoints
+        if: ${{ always() }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          result_file = Path(os.environ["RUNNER_TEMP"]) / "m6-result.json"
+          if not result_file.exists():
+              raise SystemExit(0)
+          result = json.loads(result_file.read_text())
+
+          def annotation(level, title, message):
+              message = str(message).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::{level} title={title}::{message}")
+
+          total = 100 if result["capped"] else 25 * len(result["blocks"])
+          score = f"SCORE: {result['score']}/{total}"
+          annotation("notice", "M6 score", score)
+          summary = ["## M6 grading", "", f"**{score}**", ""]
+          for gate in result["gates"]:
+              summary.append(f"- Gate {gate['name']}: {'PASS' if gate['ok'] else 'FAIL'}")
+              if not gate["ok"]:
+                  annotation("error", "M6 gate", f"{gate['name']}: {gate['detail']}")
+          for block in result["blocks"]:
+              detail = f"{block['name']}: {block['points']}/25. {block['detail']}"
+              summary.append(f"- {detail}")
+              annotation("notice" if block["points"] == 25 else "error", "M6 checkpoint", detail)
+          for block in result["skipped"]:
+              detail = f"{block['name']}: NOT CHECKED. {block['detail']}"
+              summary.append(f"- {detail}")
+              annotation("warning", "M6 checkpoint", detail)
+          for warning in result.get("warnings", []):
+              summary.append(f"- Warning: {warning}")
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as output:
+              output.write("\n".join(summary) + "\n")
+          PY

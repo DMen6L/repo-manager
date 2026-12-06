@@ -8,6 +8,13 @@
 *.key
 # Dependencies and build output: the image builds its own
 .venv
+**/.venv
+**/.pytest_cache
+**/.terraform
+**/*.tfstate
+**/*.tfstate.*
+**/*.tfvars
+**/*.tfplan
 venv
 node_modules
 **/__pycache__

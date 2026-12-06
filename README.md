@@ -33,7 +33,8 @@ The current implementation does not yet use a database, frontend, LLM integratio
 backend/
 ├── cases/                  # Small example repositories used by the API
 ├── src/backend/
-│   └── server.py           # FastAPI application and current endpoints
+│   ├── server.py           # FastAPI application and current endpoints
+│   └── metrics.py          # Request counter, latency histogram, and JSON logs
 ├── tests/                  # Backend tests
 ├── pyproject.toml
 └── uv.lock
@@ -41,19 +42,23 @@ backend/
 scripts/
 ├── run.sh                  # Starts the API service
 ├── test.sh                 # Runs tests and prints TESTS: n/n
-└── count_tests.py          # Counts test results from the JUnit report
+├── count_tests.py          # Counts test results from the JUnit report
+└── check_monitoring.py     # Checks scraping, dashboard provisioning, and query data
 
 k8s/                       # Deployment, Service, and ConfigMap
 argocd/
 └── application.yaml        # Argo CD follows main/k8s
 infra/                     # Terraform files and the committed provider lock file
 ansible/                   # Local inventory and an idempotent configuration playbook
+monitoring/                # Local app, Prometheus, Grafana, and provisioning files
+dashboards/                # The four-panel RED dashboard as Classic Grafana JSON
 
 .github/workflows/
 ├── ci.yml                  # Tests, builds, scans, and publishes the image
 ├── m5.yml                  # Tests GitOps in a throwaway kind cluster
 ├── terraform.yml           # Checks M6 IaC and exercises Docker on a disposable runner
-└── ansible.yml             # Checks repeat runs and a preview without changing files
+├── ansible.yml             # Checks repeat runs and a preview without changing files
+└── m6.yml                  # Full official M6 grader and the live monitoring stack
 ```
 
 ## Requirements
@@ -105,7 +110,7 @@ Run the test suite from the repository root:
 The script prints a normalized result such as:
 
 ```text
-TESTS: 6/6
+TESTS: 10/10
 ```
 
 It exits with code `0` when all tests pass and a non-zero code when tests fail.
@@ -113,7 +118,7 @@ It exits with code `0` when all tests pass and a non-zero code when tests fail.
 ## Continuous integration
 
 GitHub Actions runs the test workflow for pull requests and for pushes to
-`main`. The workflow:
+`main` and the `m6-finisher` branch. The workflow:
 
 1. Checks out the repository.
 2. Sets up Python 3.12 and `uv`.
@@ -136,7 +141,7 @@ uv sync --directory backend --locked
 The expected successful output is:
 
 ```text
-TESTS: 6/6
+TESTS: 10/10
 ```
 
 ## GitOps deployment
@@ -368,6 +373,109 @@ The preview reports `changed=1`; the actual file remains `PORT=8080` and the
 handler adds no restart. The **Ansible** Actions workflow verifies these
 behaviors on a fresh runner, including that localhost was actually matched.
 This practice is separate from the marked M6 infrastructure block.
+
+## Monitoring
+
+The app exposes `/metrics` using `prometheus-client==0.26.0`, installed from
+the same locked dependency file used by the Docker image. Its middleware
+records every HTTP response, including 404 and 500 responses:
+
+- `http_requests_total` is a counter with `method`, `route`, and `code` labels.
+- `http_request_duration_seconds` is a histogram with `method` and `route`
+  labels; its `_bucket`, `_count`, and `_sum` series describe the distribution.
+
+Routes use templates such as `/cases/{case_name}`. Unknown URLs all use
+`unmatched`, so random IDs and paths do not create a growing set of time
+series. Each request also writes one JSON object to stdout with its method,
+route, integer status, and duration in seconds. Query strings are omitted.
+Uvicorn's duplicate access log is disabled.
+
+Start Docker Desktop, then start the local stack with one command:
+
+```bash
+docker compose -f monitoring/compose.yaml up -d --build
+```
+
+The app is built from this checkout; Prometheus is pinned to 3.13.3 and
+Grafana to 13.2.3. All published ports bind only to `127.0.0.1`:
+
+- App metrics: <http://localhost:8080/metrics>
+- Prometheus target health: <http://localhost:9090/targets>; job `app` must be UP.
+- Grafana: <http://localhost:3000/d/repo-manager-red>; local anonymous access
+  is enabled, with no login required.
+
+Prometheus scrapes `app:8080/metrics` every five seconds. Here `app` is the
+Compose service hostname; `localhost` inside Prometheus would reach
+Prometheus itself. Grafana's provisioned Prometheus data source has the stable
+UID `prometheus`, matching every panel in `dashboards/repo-manager.json`.
+
+The dashboard asks four questions:
+
+| Panel | What it measures | Unit |
+| --- | --- | --- |
+| Requests per second, by route | `rate(http_requests_total)` summed by route | requests/sec |
+| Errors: share of 5xx answers | The rate of 5xx responses divided by all responses, with a zero-error fallback | fraction displayed as percent |
+| Latency p95 | `histogram_quantile(0.95, ...)` over bucket rates, retaining `le` | seconds |
+| Is it up? | `up{job="app"}` | UP/DOWN |
+
+The latency buckets can be added across Pods before calculating the
+percentile; averaging request durations would hide the slow tail. Grafana
+chooses the rate window with `$__rate_interval` and uses the last 15 minutes.
+Generate traffic and check that the metrics change:
+
+```bash
+for request_number in $(seq 1 60); do curl -fsS localhost:8080/healthz > /dev/null; done
+for request_number in $(seq 1 30); do curl -sS localhost:8080/nope > /dev/null; done
+curl -fsS localhost:8080/metrics
+python3 scripts/check_monitoring.py
+```
+
+The check waits for real scrapes and verifies that all four dashboard queries
+return finite values. Grafana loads the dashboard from Git on every start;
+verify that it survives recreation:
+
+```bash
+docker compose -f monitoring/compose.yaml up -d --force-recreate grafana
+python3 scripts/check_monitoring.py
+```
+
+Save any dashboard edits back to `dashboards/repo-manager.json` as a Classic
+export with sharing to another instance switched off. The file in Git is the
+durable copy. Stop this local stack with:
+
+```bash
+docker compose -f monitoring/compose.yaml down
+```
+
+In Kubernetes, `spec.template.metadata.annotations` declares
+`prometheus.io/scrape: "true"`, `prometheus.io/port: "8080"`, and
+`prometheus.io/path: "/metrics"`. These belong to the Pod template because
+Prometheus scrapes Pods. All three values are strings.
+
+For the full M6 score, open **Actions → M6 → M6 checks**. The job builds the
+current commit's image, runs it on a Docker network without internet, checks
+the metrics with promtool, scrapes using Prometheus 3.13.3, validates every
+dashboard metric name, and runs the unchanged Terraform checker. It requires
+four completed blocks and `SCORE: 100/100`, so skipped live checks cannot give
+a green result. It also starts the Compose stack and verifies that Grafana
+reloads the dashboard after recreation.
+
+To run the available live checks locally, download both pinned official
+markers outside the repository and start the stack first:
+
+```bash
+curl -fsSLo /tmp/mark_m6.py https://raw.githubusercontent.com/inf345/inf345-week12-lab/addd1ef85027130e7e3f62a3a4e65b6ff84c1c5c/mark_m6.py
+curl -fsSLo /tmp/check_iac.py https://raw.githubusercontent.com/inf345/inf345-week11-lab/26216c7e303c79a80a0e7471a8d853bce561eef0/check_iac.py
+echo "6b1e515309e26a515eb0a027da5f35768abe2428ab67fd5233abb007c3a82595  /tmp/mark_m6.py" | shasum -a 256 -c -
+echo "d35c006b73452fd303507481ee64d94fc37edeac5bc158328b91ef28db4ab547  /tmp/check_iac.py" | shasum -a 256 -c -
+backend/.venv/bin/python /tmp/mark_m6.py --path . --url http://localhost:8080 --tool terraform --check-iac /tmp/check_iac.py
+```
+
+The marker reads committed files. Without a `prometheus` binary on the local
+PATH, it lists the live scrape block as NOT CHECKED; use the GitHub workflow
+for the complete score on a Mac. The `main` publishing job must also succeed
+after merging, because official grading runs the published image for that
+commit. Finisher-branch images are tagged by SHA; only `main` updates `latest`.
 
 ## Current API
 
